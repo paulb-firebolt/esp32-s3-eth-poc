@@ -1,99 +1,226 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <DNSServer.h>
 #include "certs.h"
+#include "provisioning.h"
+#include "status.h"
 
-#define WIFI_SSID "Access Denied"
-#define WIFI_PASSWORD "thepriceoffreedom"
-#define MQTT_BROKER "192.168.0.94"
-#define MQTT_PORT 8883
-#define MQTT_USER "esp32"
-#define MQTT_PASSWORD "esp32password"
+// Forward declarations
+void checkProvisioningButton();
+void handleWiFiDisconnect();
+void handleMqttDisconnect();
+void publishDataIfTime();
+void onMqttMessage(char* topic, byte* payload, unsigned int length);
 
+// Global objects
+ProvisioningManager provisioningMgr;
 WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
+ProvisioningManager::Credentials currentCreds;
+StatusServer statusServer;
 
-void connectToWiFi() {
-  Serial.print("[WiFi] Connecting to ");
-  Serial.println(WIFI_SSID);
+// Configuration
+#define MQTT_RECONNECT_TIMEOUT 10000
+#define WIFI_RECONNECT_TIMEOUT 30000
+#define MQTT_PUBLISH_INTERVAL 5000
+#define BUTTON_PIN 0
+#define BUTTON_HOLD_TIME 3000
+
+// Timing variables
+unsigned long lastMqttAttempt = 0;
+unsigned long lastWifiAttempt = 0;
+unsigned long lastPublish = 0;
+unsigned long buttonPressTime = 0;
+bool buttonPressed = false;
+bool mqtt_connected = false;
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  Serial.println("\n\n========================================");
+  Serial.println("ESP32-S3 MQTT/TLS with WiFi Provisioning");
+  Serial.println("========================================");
   Serial.flush();
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  provisioningMgr.begin();
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
 
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
-  }
-  Serial.println();
-  Serial.flush();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("[WiFi] ✓ Connected! IP: ");
-    Serial.println(WiFi.localIP());
-    Serial.flush();
-  }
-}
-
-void connectToMqtt() {
-  Serial.print("[MQTT] Connecting to ");
-  Serial.print(MQTT_BROKER);
-  Serial.print(":");
-  Serial.println(MQTT_PORT);
-  Serial.flush();
-
-  // Load all three certificates for mutual TLS
-  Serial.println("[TLS] Loading certificates for mutual TLS...");
-
-  // CA cert - verify the broker
-  espClient.setCACert(ca_cert);
-  Serial.println("[TLS]   ✓ CA cert loaded");
-
-  // Client cert - prove our identity
-  espClient.setCertificate(client_cert);
-  Serial.println("[TLS]   ✓ Client cert loaded");
-
-  // Client key - sign the TLS handshake
-  espClient.setPrivateKey(client_key);
-  Serial.println("[TLS]   ✓ Private key loaded");
-  Serial.flush();
-
-  Serial.println("[TLS] Initiating TLS handshake...");
-  if (!espClient.connect(MQTT_BROKER, MQTT_PORT)) {
-    Serial.println("[TLS] ✗ TLS handshake failed!");
+  if (!provisioningMgr.hasCredentials()) {
+    Serial.println("[Setup] No credentials found. Starting AP mode...");
+    provisioningMgr.startAPMode();
     Serial.flush();
     return;
   }
 
-  Serial.println("[TLS] ✓ TLS handshake successful!");
+  currentCreds = provisioningMgr.loadCredentials();
+  Serial.println("[Setup] Credentials loaded from NVS");
+  Serial.print("[Setup] WiFi SSID: ");
+  Serial.println(currentCreds.wifi_ssid);
+  Serial.print("[Setup] MQTT Broker: ");
+  Serial.print(currentCreds.mqtt_broker);
+  Serial.print(":");
+  Serial.println(currentCreds.mqtt_port);
+  Serial.println("[Setup] Attempting WiFi connection...");
   Serial.flush();
 
-  // Now authenticate via MQTT
-  if (mqttClient.connect("ESP32-S3-mTLS", MQTT_USER, MQTT_PASSWORD)) {
-    Serial.println("[MQTT] ✓ Connected and authenticated!");
-    Serial.flush();
-    mqttClient.subscribe("test/command");
-    Serial.println("[MQTT] Subscribed to: test/command");
-  } else {
-    Serial.print("[MQTT] ✗ Auth failed: ");
-    Serial.println(mqttClient.state());
-  }
-  Serial.flush();
+  mqttClient.setServer(currentCreds.mqtt_broker.c_str(), currentCreds.mqtt_port);
+  mqttClient.setCallback(onMqttMessage);
 }
 
-void publishTestData() {
-  if (!mqttClient.connected()) return;
+void loop() {
+  if (provisioningMgr.isProvisioning()) {
+    provisioningMgr.handleWebServer();
+    checkProvisioningButton();
 
-  String payload = "{\"device\": \"ESP32-S3-mTLS\", \"ip\": \"";
-  payload += WiFi.localIP().toString();
-  payload += "\", \"rssi\": " + String(WiFi.RSSI());
-  payload += ", \"uptime\": " + String(millis() / 1000) + "}";
+    static unsigned long lastDebug = 0;
+    if (millis() - lastDebug > 5000) {
+      lastDebug = millis();
+      Serial.print("[AP] Connected devices: ");
+      Serial.println(WiFi.softAPgetStationNum());
+      Serial.flush();
+    }
 
-  if (mqttClient.publish("test/esp32/status", payload.c_str())) {
-    Serial.print("[MQTT] ✓ Published: ");
-    Serial.println(payload);
+    delay(10);
+    return;
+  }
+
+  checkProvisioningButton();
+
+  static bool mdnsStarted = false;
+  if (WiFi.status() != WL_CONNECTED) {
+    handleWiFiDisconnect();
+    mdnsStarted = false;
+  } else {
+    if (!mdnsStarted) {
+      mdnsStarted = true;
+      statusServer.begin("esp32-thermal", currentCreds.mqtt_broker, &mqtt_connected);
+    }
+
+    statusServer.handleClient();
+
+    if (!mqttClient.connected()) {
+      handleMqttDisconnect();
+    } else {
+      mqttClient.loop();
+      publishDataIfTime();
+    }
+  }
+
+  delay(100);
+}
+
+void checkProvisioningButton() {
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    if (!buttonPressed) {
+      buttonPressed = true;
+      buttonPressTime = millis();
+      Serial.println("[Button] Pressed");
+    } else if (millis() - buttonPressTime > BUTTON_HOLD_TIME) {
+      Serial.println("[Button] Held for 3 seconds - entering provisioning mode");
+      provisioningMgr.clearCredentials();
+      provisioningMgr.startAPMode();
+      buttonPressed = false;
+    }
+  } else {
+    buttonPressed = false;
+  }
+}
+
+void handleWiFiDisconnect() {
+  unsigned long now = millis();
+
+  if (now - lastWifiAttempt > WIFI_RECONNECT_TIMEOUT) {
+    lastWifiAttempt = now;
+    Serial.println("[WiFi] Attempting connection...");
+    Serial.flush();
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(currentCreds.wifi_ssid.c_str(), currentCreds.wifi_password.c_str());
+  }
+
+  static unsigned long lastDot = 0;
+  if (now - lastDot > 500) {
+    lastDot = now;
+    Serial.print(".");
+    Serial.flush();
+  }
+}
+
+void handleMqttDisconnect() {
+  unsigned long now = millis();
+
+  if (now - lastMqttAttempt > MQTT_RECONNECT_TIMEOUT) {
+    lastMqttAttempt = now;
+
+    Serial.print("[MQTT] Connecting to ");
+    Serial.print(currentCreds.mqtt_broker);
+    Serial.print(":");
+    Serial.println(currentCreds.mqtt_port);
+    Serial.flush();
+
+    espClient.setCACert(ca_cert);
+    espClient.setCertificate(client_cert);
+    espClient.setPrivateKey(client_key);
+
+    if (!espClient.connect(currentCreds.mqtt_broker.c_str(), currentCreds.mqtt_port)) {
+      Serial.println("[TLS] Connection failed");
+      Serial.flush();
+      mqtt_connected = false;
+      return;
+    }
+
+    Serial.println("[TLS] ✓ Connected");
+
+    if (mqttClient.connect("ESP32-S3-Thermal",
+                          currentCreds.mqtt_user.c_str(),
+                          currentCreds.mqtt_password.c_str())) {
+      Serial.println("[MQTT] ✓ Authenticated");
+      Serial.flush();
+      mqtt_connected = true;
+
+      String commandTopic = currentCreds.mqtt_topic + "/command";
+      mqttClient.subscribe(commandTopic.c_str());
+      Serial.print("[MQTT] Subscribed to: ");
+      Serial.println(commandTopic);
+      Serial.flush();
+    } else {
+      Serial.print("[MQTT] Auth failed: ");
+      Serial.println(mqttClient.state());
+      Serial.flush();
+      mqtt_connected = false;
+    }
+  }
+}
+
+void publishDataIfTime() {
+  unsigned long now = millis();
+
+  if (now - lastPublish > MQTT_PUBLISH_INTERVAL) {
+    lastPublish = now;
+
+    JsonDocument doc;
+    doc["device"] = "ESP32-S3-Thermal";
+    doc["ip"] = WiFi.localIP().toString();
+    doc["rssi"] = WiFi.RSSI();
+    doc["uptime"] = millis() / 1000;
+    doc["people"] = 0;
+    doc["timestamp"] = millis();
+
+    String payload;
+    serializeJson(doc, payload);
+
+    String presenceTopic = currentCreds.mqtt_topic + "/presence";
+    if (mqttClient.publish(presenceTopic.c_str(), payload.c_str())) {
+      Serial.print("[MQTT] ✓ Published: ");
+      Serial.println(presenceTopic);
+    } else {
+      Serial.println("[MQTT] Publish failed");
+    }
     Serial.flush();
   }
 }
@@ -102,62 +229,26 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   Serial.print("[MQTT] Message on: ");
   Serial.println(topic);
   Serial.print("[MQTT] Payload: ");
+
   for (unsigned int i = 0; i < length; i++) {
     Serial.print((char)payload[i]);
   }
   Serial.println();
   Serial.flush();
-}
 
-void setup() {
-  Serial.begin(115200);
-  delay(2000);
+  JsonDocument doc;
+  deserializeJson(doc, (const byte*)payload, length);
 
-  Serial.println("\n\n========================================");
-  Serial.println("ESP32-S3 MQTT/TLS with Mutual Authentication");
-  Serial.println("========================================");
-  Serial.flush();
+  if (doc["action"].is<String>()) {
+    String action = doc["action"];
+    Serial.print("[MQTT] Action: ");
+    Serial.println(action);
 
-  connectToWiFi();
-
-  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
-  mqttClient.setCallback(onMqttMessage);
-
-  connectToMqtt();
-
-  Serial.println("========================================");
-  Serial.flush();
-}
-
-void loop() {
-  // Maintain WiFi
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[WiFi] Disconnected, reconnecting...");
-    Serial.flush();
-    connectToWiFi();
-    delay(5000);
-    return;
-  }
-
-  // Maintain MQTT
-  if (!mqttClient.connected()) {
-    static unsigned long lastAttempt = 0;
-    if (millis() - lastAttempt > 10000) {
-      lastAttempt = millis();
-      Serial.println("[MQTT] Reconnecting...");
-      Serial.flush();
-      connectToMqtt();
+    if (action == "reset") {
+      Serial.println("[MQTT] Factory reset requested");
+      provisioningMgr.clearCredentials();
+      delay(1000);
+      ESP.restart();
     }
-  } else {
-    mqttClient.loop();
   }
-
-  // Publish every 5 seconds
-  static unsigned long lastPublish = 0;
-  if (millis() - lastPublish > 5000) {
-    lastPublish = millis();
-    publishTestData();
-  }
-
-  delay(100);
 }
