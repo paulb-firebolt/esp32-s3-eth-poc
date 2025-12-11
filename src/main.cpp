@@ -8,6 +8,7 @@
 #include "certs.h"
 #include "provisioning.h"
 #include "status.h"
+#include "network.h"
 
 // Forward declarations
 void checkProvisioningButton();
@@ -22,6 +23,7 @@ WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
 ProvisioningManager::Credentials currentCreds;
 StatusServer statusServer;
+ConnectivityManager networkMgr;
 
 // Configuration
 #define MQTT_RECONNECT_TIMEOUT 10000
@@ -50,9 +52,15 @@ void setup() {
   provisioningMgr.begin();
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
+  // Always try to initialize network (Ethernet + WiFi)
+  Serial.println("[Setup] Initializing network...");
+  Serial.flush();
+
   if (!provisioningMgr.hasCredentials()) {
     Serial.println("[Setup] No credentials found. Starting AP mode...");
     provisioningMgr.startAPMode();
+    // Still try Ethernet even in AP mode
+    networkMgr.begin("", "");
     Serial.flush();
     return;
   }
@@ -70,11 +78,27 @@ void setup() {
 
   mqttClient.setServer(currentCreds.mqtt_broker.c_str(), currentCreds.mqtt_port);
   mqttClient.setCallback(onMqttMessage);
+
+  // Start network manager (WiFi + Ethernet)
+  networkMgr.begin(currentCreds.wifi_ssid.c_str(), currentCreds.wifi_password.c_str());
 }
 
 void loop() {
   if (provisioningMgr.isProvisioning()) {
+    // In AP mode - serve provisioning page
     provisioningMgr.handleWebServer();
+
+    // Also handle network requests (for Ethernet provisioning)
+    networkMgr.update();
+
+    static bool ethernetServerStarted = false;
+    if (networkMgr.isConnected() && networkMgr.getConnectionType() == ConnectivityManager::ETHERNET && !ethernetServerStarted) {
+      ethernetServerStarted = true;
+      Serial.println("[Main] Ethernet connected in AP mode, starting status server for provisioning page");
+      statusServer.begin("esp32-thermal", currentCreds.mqtt_broker, &mqtt_connected);
+    }
+
+    statusServer.handleClient();
     checkProvisioningButton();
 
     static unsigned long lastDebug = 0;
@@ -82,6 +106,10 @@ void loop() {
       lastDebug = millis();
       Serial.print("[AP] Connected devices: ");
       Serial.println(WiFi.softAPgetStationNum());
+      if (networkMgr.isConnected()) {
+        Serial.print("[AP] Ethernet: ");
+        Serial.println(networkMgr.getLocalIP());
+      }
       Serial.flush();
     }
 
@@ -91,24 +119,60 @@ void loop() {
 
   checkProvisioningButton();
 
-  static bool mdnsStarted = false;
-  if (WiFi.status() != WL_CONNECTED) {
-    handleWiFiDisconnect();
-    mdnsStarted = false;
-  } else {
-    if (!mdnsStarted) {
-      mdnsStarted = true;
+  // Update network connectivity (WiFi + Ethernet)
+  networkMgr.update();
+
+  static bool statusServerStarted = false;
+  static unsigned long lastStatus = 0;
+
+  // Debug output every 5 seconds
+  if (millis() - lastStatus > 5000) {
+    lastStatus = millis();
+    Serial.print("[Main] Network status: ");
+    Serial.print(networkMgr.getConnectionTypeString());
+    Serial.print(" | Connected: ");
+    Serial.println(networkMgr.isConnected() ? "YES" : "NO");
+    if (networkMgr.isConnected()) {
+      Serial.print("[Main] IP: ");
+      Serial.println(networkMgr.getLocalIP());
+    }
+    Serial.flush();
+  }
+
+  if (networkMgr.isConnected()) {
+    // Connected via WiFi or Ethernet
+    if (!statusServerStarted) {
+      statusServerStarted = true;
+      Serial.print("[Main] Connected via ");
+      Serial.println(networkMgr.getConnectionTypeString());
+      Serial.print("[Main] IP: ");
+      Serial.println(networkMgr.getLocalIP());
+      Serial.flush();
+
       statusServer.begin("esp32-thermal", currentCreds.mqtt_broker, &mqtt_connected);
+
+      // Set reset callback after status server is initialized
+      statusServer.setResetCallback([]() {
+        Serial.println("[API] Factory reset via web");
+        Serial.flush();
+        provisioningMgr.clearCredentials();
+        delay(500);
+        ESP.restart();
+      });
     }
 
+    // Handle status server requests
     statusServer.handleClient();
 
+    // Try to maintain MQTT
     if (!mqttClient.connected()) {
       handleMqttDisconnect();
     } else {
       mqttClient.loop();
       publishDataIfTime();
     }
+  } else {
+    statusServerStarted = false;
   }
 
   delay(100);
@@ -128,26 +192,6 @@ void checkProvisioningButton() {
     }
   } else {
     buttonPressed = false;
-  }
-}
-
-void handleWiFiDisconnect() {
-  unsigned long now = millis();
-
-  if (now - lastWifiAttempt > WIFI_RECONNECT_TIMEOUT) {
-    lastWifiAttempt = now;
-    Serial.println("[WiFi] Attempting connection...");
-    Serial.flush();
-
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(currentCreds.wifi_ssid.c_str(), currentCreds.wifi_password.c_str());
-  }
-
-  static unsigned long lastDot = 0;
-  if (now - lastDot > 500) {
-    lastDot = now;
-    Serial.print(".");
-    Serial.flush();
   }
 }
 
